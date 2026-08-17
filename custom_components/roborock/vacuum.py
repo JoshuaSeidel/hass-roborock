@@ -1,11 +1,13 @@
 """Support for Roborock vacuum class."""
 
+import asyncio
 import logging
 from typing import Any
 
 from roborock.data import RoborockStateCode, SCWindMapping, WorkStatusMapping
+from roborock.data.b01_q7.b01_q7_code_mappings import CleanTaskTypeMapping, SCDeviceCleanParam
 from roborock.exceptions import RoborockException
-from roborock.roborock_typing import RoborockCommand
+from roborock.roborock_typing import RoborockB01Q7Methods, RoborockCommand
 
 from homeassistant.components.vacuum import (
     Segment,
@@ -18,17 +20,13 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import DOMAIN
+from .q7_room_map import fetch_rooms
 from .coordinator import (
     RoborockB01Q7UpdateCoordinator,
-    RoborockB01Q10UpdateCoordinator,
     RoborockConfigEntry,
     RoborockDataUpdateCoordinator,
 )
-from .entity import (
-    RoborockCoordinatedEntityB01Q7,
-    RoborockCoordinatedEntityB01Q10,
-    RoborockCoordinatedEntityV1,
-)
+from .entity import RoborockCoordinatedEntityB01Q7, RoborockCoordinatedEntityV1
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,10 +87,6 @@ async def async_setup_entry(
     async_add_entities(
         RoborockQ7Vacuum(coordinator)
         for coordinator in config_entry.runtime_data.b01_q7
-    )
-    async_add_entities(
-        RoborockQ10Vacuum(coordinator)
-        for coordinator in config_entry.runtime_data.b01_q10
     )
 
 
@@ -317,6 +311,7 @@ class RoborockQ7Vacuum(RoborockCoordinatedEntityB01Q7, StateVacuumEntity):
         | VacuumEntityFeature.LOCATE
         | VacuumEntityFeature.STATE
         | VacuumEntityFeature.START
+        | VacuumEntityFeature.CLEAN_AREA
     )
     _attr_translation_key = DOMAIN
     _attr_name = None
@@ -333,6 +328,12 @@ class RoborockQ7Vacuum(RoborockCoordinatedEntityB01Q7, StateVacuumEntity):
             coordinator.duid_slug,
             coordinator,
         )
+        # Map fetches are serialized: the MAP_RESPONSE protocol doesn't
+        # carry a correlating message id, so overlapping fetches could
+        # otherwise pick up each other's response (see fetch_raw_map_payload
+        # in q7_room_map.py). Mirrors the same precaution upstream's
+        # MapContentTrait takes for the same reason.
+        self._map_fetch_lock = asyncio.Lock()
 
     @property
     def fan_speed_list(self) -> list[str]:
@@ -450,175 +451,89 @@ class RoborockQ7Vacuum(RoborockCoordinatedEntityB01Q7, StateVacuumEntity):
             ) from err
 
 
-class RoborockQ10Vacuum(RoborockCoordinatedEntityB01Q10, StateVacuumEntity):
-    """Representation of a Roborock Q10 vacuum."""
+    async def async_get_segments(self) -> list[Segment]:
+        """Get the rooms that can be cleaned.
 
-    _attr_icon = "mdi:robot-vacuum"
-    _attr_supported_features = (
-        VacuumEntityFeature.PAUSE
-        | VacuumEntityFeature.STOP
-        | VacuumEntityFeature.RETURN_HOME
-        | VacuumEntityFeature.FAN_SPEED
-        | VacuumEntityFeature.SEND_COMMAND
-        | VacuumEntityFeature.LOCATE
-        | VacuumEntityFeature.STATE
-        | VacuumEntityFeature.START
-    )
-    _attr_translation_key = DOMAIN
-    _attr_name = None
-    coordinator: RoborockB01Q10UpdateCoordinator
+        Fetches and decodes the current map's SCMap payload (see
+        q7_room_map.py for why this is implemented locally rather than
+        using an upstream trait). Every call re-fetches from the device
+        rather than caching, since room layout can change after a
+        re-scan/re-split in the vendor app.
+        """
+        try:
+            map_list_result = await self.coordinator.api.send(
+                RoborockB01Q7Methods.GET_MAP_LIST, {}
+            )
+        except RoborockException as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="command_failed",
+                translation_placeholders={"command": "get_map_list"},
+            ) from err
 
-    def __init__(
-        self,
-        coordinator: RoborockB01Q10UpdateCoordinator,
+        current_map_id: int | None = None
+        if isinstance(map_list_result, dict):
+            for m in map_list_result.get("map_list", []):
+                if m.get("cur"):
+                    current_map_id = m.get("id")
+                    break
+        if current_map_id is None:
+            return []
+
+        device_info = self.coordinator.device.device_info
+        product = self.coordinator.device.product
+        if device_info.sn is None or product.model is None:
+            _LOGGER.warning(
+                "Cannot fetch Q7 room segments: device serial or model unavailable"
+            )
+            return []
+
+        try:
+            async with self._map_fetch_lock:
+                rooms = await fetch_rooms(
+                    self.coordinator.api._channel,  # noqa: SLF001
+                    current_map_id,
+                    device_info.sn,
+                    product.model,
+                )
+        except RoborockException as err:
+            _LOGGER.warning("Failed to fetch/decode Q7 room map: %s", err)
+            return []
+
+        return [
+            Segment(id=str(room.room_id), name=room.name)
+            for room in rooms
+        ]
+
+    async def async_clean_segments(
+        self, segment_ids: list[str], **kwargs: Any
     ) -> None:
-        """Initialize a vacuum."""
-        StateVacuumEntity.__init__(self)
-        RoborockCoordinatedEntityB01Q10.__init__(
-            self,
-            coordinator.duid_slug,
-            coordinator,
-        )
+        """Clean the specified rooms.
 
-    @property
-    def fan_speed_list(self) -> list[str]:
-        """Get the list of available fan speeds."""
-        # Q10 fan speeds: close, quiet, normal, strong, max, super
-        return ["close", "quiet", "normal", "strong", "max", "super"]
-
-    @property
-    def activity(self) -> VacuumActivity | None:
-        """Return the status of the vacuum cleaner."""
-        if self.coordinator.data and hasattr(self.coordinator.data, 'status'):
-            status_value = self.coordinator.data.status
-            if status_value:
-                # Map Q10 status to VacuumActivity
-                # Basic mapping - may need refinement based on actual status values
-                status_name = str(status_value).lower() if hasattr(status_value, '__str__') else ""
-                if 'cleaning' in status_name or 'sweep' in status_name or 'mop' in status_name:
-                    return VacuumActivity.CLEANING
-                elif 'charging' in status_name or 'charge' in status_name:
-                    return VacuumActivity.DOCKED
-                elif 'pause' in status_name:
-                    return VacuumActivity.PAUSED
-                elif 'return' in status_name or 'docking' in status_name:
-                    return VacuumActivity.RETURNING
-                elif 'error' in status_name or 'fault' in status_name:
-                    return VacuumActivity.ERROR
-        return VacuumActivity.IDLE
-
-    @property
-    def fan_speed(self) -> str | None:
-        """Return the fan speed of the vacuum cleaner."""
-        if self.coordinator.data and hasattr(self.coordinator.data, 'fan_level'):
-            fan_level = self.coordinator.data.fan_level
-            if fan_level and hasattr(fan_level, 'name'):
-                return fan_level.name.lower()
-        return None
-
-    async def async_start(self) -> None:
-        """Start the vacuum."""
+        segment_ids are the string form of the room IDs returned by
+        async_get_segments (e.g. "18" for Kitchen).
+        """
         try:
-            await self.coordinator.api.vacuum.start_clean()
-        except RoborockException as err:
+            room_ids = [int(seg_id) for seg_id in segment_ids]
+        except ValueError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="command_failed",
-                translation_placeholders={
-                    "command": "start_clean",
-                },
+                translation_placeholders={"command": "clean_segments"},
             ) from err
 
-    async def async_pause(self) -> None:
-        """Pause the vacuum."""
         try:
-            await self.coordinator.api.vacuum.pause_clean()
+            await self.coordinator.api.send(
+                RoborockB01Q7Methods.SET_ROOM_CLEAN,
+                {
+                    "clean_type": CleanTaskTypeMapping.ROOM.code,
+                    "ctrl_value": SCDeviceCleanParam.START.code,
+                    "room_ids": room_ids,
+                },
+            )
         except RoborockException as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="command_failed",
-                translation_placeholders={
-                    "command": "pause_clean",
-                },
-            ) from err
-
-    async def async_stop(self, **kwargs: Any) -> None:
-        """Stop the vacuum."""
-        try:
-            await self.coordinator.api.vacuum.stop_clean()
-        except RoborockException as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="command_failed",
-                translation_placeholders={
-                    "command": "stop_clean",
-                },
-            ) from err
-
-    async def async_return_to_base(self, **kwargs: Any) -> None:
-        """Send vacuum back to base."""
-        try:
-            await self.coordinator.api.vacuum.return_to_dock()
-        except RoborockException as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="command_failed",
-                translation_placeholders={
-                    "command": "return_to_dock",
-                },
-            ) from err
-
-    async def async_locate(self, **kwargs: Any) -> None:
-        """Locate vacuum."""
-        try:
-            # Q10 uses the command API for find/locate
-            await self.coordinator.api.command.send("app_find_device", {})
-        except RoborockException as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="command_failed",
-                translation_placeholders={
-                    "command": "app_find_device",
-                },
-            ) from err
-
-    async def async_set_fan_speed(self, fan_speed: str, **kwargs: Any) -> None:
-        """Set vacuum fan speed."""
-        try:
-            # Map fan speed string to Q10 fan level value
-            fan_mapping = {
-                "close": 0,
-                "quiet": 1,
-                "normal": 2,
-                "strong": 3,
-                "max": 4,
-                "super": 8,
-            }
-            if fan_speed in fan_mapping:
-                await self.coordinator.api.vacuum.set_fan_level(fan_mapping[fan_speed])
-        except RoborockException as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="command_failed",
-                translation_placeholders={
-                    "command": "set_fan_speed",
-                },
-            ) from err
-
-    async def async_send_command(
-        self,
-        command: str,
-        params: dict[str, Any] | list[Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        """Send a command to a vacuum cleaner."""
-        try:
-            await self.coordinator.api.command.send(command, params)
-        except RoborockException as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="command_failed",
-                translation_placeholders={
-                    "command": command,
-                },
+                translation_placeholders={"command": "clean_segments"},
             ) from err
