@@ -1,8 +1,10 @@
 {
   "domain": "roborock",
   "name": "Roborock (Extended B01 Support)",
-  "version": "1.2.4",
-  "codeowners": ["@JoshuaSeidel"],
+  "version": "1.1.0",
+  "codeowners": [
+    "@JoshuaSeidel"
+  ],
   "config_flow": true,
   "dhcp": [
     {
@@ -19,10 +21,13 @@
   "issue_tracker": "https://github.com/JoshuaSeidel/hass-roborock/issues",
   "integration_type": "hub",
   "iot_class": "local_polling",
-  "loggers": ["roborock"],
+  "loggers": [
+    "roborock"
+  ],
   "requirements": [
     "python-roborock==4.17.1",
-    "vacuum-map-parser-roborock==0.1.4"
+    "vacuum-map-parser-roborock==0.1.4",
+    "pycryptodome>=3.19.0"
   ],
   "homeassistant": "2026.3.0"
 }
